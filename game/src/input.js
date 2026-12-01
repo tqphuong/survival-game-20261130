@@ -1,58 +1,88 @@
-// Keyboard + mouse input, kept apart from the game logic so the controls
-// are one small file to read.
-export function createInput(canvas) {
-  const keys = new Set();
-  const pressed = new Set(); // keys pressed since last poll (edge trigger)
-  const mouse = { x: 0, y: 0, worldX: 0, worldY: 0, clicked: false, down: false };
+// Ember Isle — input. Keyboard state plus mouse clicks, translated into
+// world coordinates. The game loop polls `keys` every frame; clicks arrive
+// as events the loop consumes through `takeClick()`.
+window.EmberInput = (function () {
+  const keys = { up: false, down: false, left: false, right: false };
+  let clickQueue = [];
+  let keyQueue = [];
+  let mouseDown = false;
+  let canvas = null;
+  let onFirstGesture = null;
 
-  const keyName = (event) => {
-    const k = event.key;
-    if (k === ' ') return 'space';
-    return k.length === 1 ? k.toLowerCase() : k.toLowerCase();
+  const KEYMAP = {
+    KeyW: 'up',
+    ArrowUp: 'up',
+    KeyS: 'down',
+    ArrowDown: 'down',
+    KeyA: 'left',
+    ArrowLeft: 'left',
+    KeyD: 'right',
+    ArrowRight: 'right',
   };
 
-  window.addEventListener('keydown', (event) => {
-    const name = keyName(event);
-    if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(name) || name === 'space') {
-      event.preventDefault();
-    }
-    if (!keys.has(name)) pressed.add(name);
-    keys.add(name);
-  });
-  window.addEventListener('keyup', (event) => keys.delete(keyName(event)));
-  window.addEventListener('blur', () => { keys.clear(); mouse.down = false; });
+  function attach(canvasEl, gestureCallback) {
+    canvas = canvasEl;
+    onFirstGesture = gestureCallback || null;
 
-  canvas.addEventListener('mousemove', (event) => {
+    window.addEventListener('keydown', function (e) {
+      if (onFirstGesture) onFirstGesture();
+      const dir = KEYMAP[e.code];
+      if (dir) {
+        keys[dir] = true;
+        e.preventDefault();
+        return;
+      }
+      // Action keys are queued once per press (no auto-repeat).
+      if (!e.repeat && ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'KeyF', 'KeyQ', 'KeyM', 'KeyR', 'Enter', 'Space'].indexOf(e.code) !== -1) {
+        keyQueue.push(e.code);
+        e.preventDefault();
+      }
+    });
+    window.addEventListener('keyup', function (e) {
+      const dir = KEYMAP[e.code];
+      if (dir) keys[dir] = false;
+    });
+    canvasEl.addEventListener('mousedown', function (e) {
+      if (onFirstGesture) onFirstGesture();
+      mouseDown = true;
+      clickQueue.push(toWorld(e));
+    });
+    window.addEventListener('mouseup', function () {
+      mouseDown = false;
+    });
+    canvasEl.addEventListener('contextmenu', function (e) {
+      e.preventDefault();
+    });
+    window.addEventListener('blur', function () {
+      keys.up = keys.down = keys.left = keys.right = false;
+    });
+  }
+
+  function toWorld(e) {
     const rect = canvas.getBoundingClientRect();
-    mouse.x = event.clientX - rect.left;
-    mouse.y = event.clientY - rect.top;
-  });
-  canvas.addEventListener('mousedown', (event) => {
-    const rect = canvas.getBoundingClientRect();
-    mouse.x = event.clientX - rect.left;
-    mouse.y = event.clientY - rect.top;
-    mouse.down = true;
-    mouse.clicked = true;
-  });
-  window.addEventListener('mouseup', () => { mouse.down = false; });
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
+    };
+  }
 
   return {
-    keys,
-    mouse,
-    isDown(name) { return keys.has(name); },
-    // True once per physical press; callers consume it each frame.
-    wasPressed(name) { return pressed.has(name); },
-    consumePressed() { pressed.clear(); },
-    consumeClick() { const c = mouse.clicked; mouse.clicked = false; return c; },
-    moveAxis() {
-      let x = 0;
-      let y = 0;
-      if (keys.has('a') || keys.has('arrowleft')) x -= 1;
-      if (keys.has('d') || keys.has('arrowright')) x += 1;
-      if (keys.has('w') || keys.has('arrowup')) y -= 1;
-      if (keys.has('s') || keys.has('arrowdown')) y += 1;
-      if (x !== 0 && y !== 0) { x *= Math.SQRT1_2; y *= Math.SQRT1_2; }
-      return { x, y };
+    attach: attach,
+    keys: keys,
+    isMouseDown: function () {
+      return mouseDown;
+    },
+    takeClick: function () {
+      return clickQueue.shift() || null;
+    },
+    takeKey: function () {
+      return keyQueue.shift() || null;
+    },
+    clearQueues: function () {
+      clickQueue = [];
+      keyQueue = [];
     },
   };
-}
+})();

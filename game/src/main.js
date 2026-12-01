@@ -1,291 +1,381 @@
-// Ember Isle — game loop and rules: the day/night clock, wolf spawning,
-// gathering, crafting keys, eating, winning and losing.
-import { CONFIG } from './config.js';
-import { createInput } from './input.js';
-import { createWorld, nearestNode, nearestLitFire, clampToIsland } from './world.js';
-import { createPlayer, movePlayer, tickNeeds, eatBerries, gatherFrom, damagePlayer } from './player.js';
-import { createWolves, spawnWolf, updateWolves, spearHit, removeDeadWolves } from './enemies.js';
-import { RECIPES, craft, feedFire } from './crafting.js';
-import { createRenderer, daylight } from './render.js';
-import { createAudio } from './audio.js';
-import { applyShotScene } from './shots.js';
-import { clamp, distance } from './random.js';
+// Ember Isle — the game loop. Owns the clock, the day/night rhythm, wolf
+// spawns, win/lose, and the wiring between input, player, world, enemies,
+// crafting, audio and the renderer. Everything else is a module; this file
+// is the glue.
+(function () {
+  const C = window.EmberConfig;
 
-const canvas = document.getElementById('game');
-const statusEl = document.getElementById('status');
-const input = createInput(canvas);
-const renderer = createRenderer(canvas);
-const audio = createAudio();
+  const canvas = document.getElementById('game');
+  const hud = {
+    healthFill: document.getElementById('health-fill'),
+    healthText: document.getElementById('health-text'),
+    hungerFill: document.getElementById('hunger-fill'),
+    hungerText: document.getElementById('hunger-text'),
+    dayText: document.getElementById('day-text'),
+    clockText: document.getElementById('clock-text'),
+    invText: document.getElementById('inv-text'),
+    fireText: document.getElementById('fire-text'),
+    wolfText: document.getElementById('wolf-text'),
+    message: document.getElementById('message'),
+    overlay: document.getElementById('overlay'),
+    overlayTitle: document.getElementById('overlay-title'),
+    overlayBody: document.getElementById('overlay-body'),
+  };
 
-const game = {
-  state: 'title', // title | playing | won | lost
-  day: 1,
-  dayTime: 0.08, // 0..1 through the day
-  world: createWorld(20261130),
-  player: createPlayer(),
-  wolves: createWolves(),
-  log: ['Washed up on Ember Isle. Gather wood, stone and berries — survive 5 days.'],
-  wolvesSpawnedTonight: 0,
-  wolvesTonight: 0,
-  timeSec: 0,
-  lastFrameSec: 0,
-  shotMode: false,
-};
+  let world = window.EmberWorld.create();
+  let player = window.EmberPlayer.create();
+  let wolves = [];
+  let day = 1;
+  let dayFraction = 0.08; // just after dawn on day 1
+  let nightSpawned = false;
+  let phase = 'title'; // title | playing | won | lost
+  let message = '';
+  let messageUntil = 0;
+  let timeSec = 0;
+  let lastTs = 0;
+  let mouseHeld = false;
+  let gatherByMouse = false; // only a real held click is cancelled on release
+  let mouseWorld = null;
+  let growlCooldown = 0;
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-if (shot) {
-  game.shotMode = applyShotScene(game, shot);
-  if (game.shotMode) game.state = 'playing';
-}
+  window.EmberRender.init(canvas, hud);
+  window.EmberInput.attach(canvas, function () {
+    window.EmberAudio.unlock();
+  });
+  window.EmberShots.bind(api());
+  window.EmberShots.install();
 
-function log(message) {
-  game.log.push(message);
-  if (game.log.length > 8) game.log.shift();
-  statusEl.textContent = message;
-}
-
-function startGame() {
-  game.state = 'playing';
-  log('Day 1 — gather by day, keep a fire burning by night.');
-}
-
-function winGame() {
-  game.state = 'won';
-  log(`You survived ${CONFIG.winDay} days on Ember Isle!`);
-}
-
-function loseGame(reason) {
-  game.state = 'lost';
-  game.loseReason = reason;
-  log(reason);
-}
-
-function isNight() {
-  return game.dayTime >= CONFIG.nightStart && game.dayTime < CONFIG.nightEnd;
-}
-
-function update(dt) {
-  const { player, world } = game;
-  game.timeSec += dt;
-
-  // Rain drifts in and out; it never puts the fire out, but it is weather.
-  const rainTarget = isNight() && Math.sin(game.timeSec * 0.05) > 0.2 ? 0.4 : 0;
-  world.rain += (rainTarget - world.rain) * dt * 0.3;
-  for (const drop of world.raindrops) {
-    drop.y += drop.speed * dt;
-    if (drop.y > 520) { drop.y = -520; drop.x = (Math.random() - 0.5) * 1400; }
+  // -- clock helpers -------------------------------------------------------
+  function isNight() {
+    return dayFraction >= C.NIGHT_START;
   }
 
-  // The clock: a full day/night cycle every dayLengthSec seconds.
-  game.dayTime += dt / CONFIG.dayLengthSec;
-  if (game.dayTime >= 1) {
-    game.dayTime -= 1;
-    game.day += 1;
-    game.wolvesSpawnedTonight = 0;
-    if (game.day > CONFIG.winDay) { winGame(); return; }
-    log(`Dawn of day ${game.day} — you survived the night.`);
-    if (game.day === 3) log('The wolves grow bolder from tonight.');
+  function nightAlpha() {
+    // Dusk ramps in over the first 8% of the night, dawn ramps out the same.
+    if (!isNight()) return 0;
+    const into = (dayFraction - C.NIGHT_START) / (1 - C.NIGHT_START);
+    if (into < 0.08) return (into / 0.08) * 0.62;
+    if (into > 0.94) return ((1 - into) / 0.06) * 0.62;
+    return 0.62;
   }
 
-  // Campfires burn fuel; an unfed fire goes out.
-  for (const fire of world.fires) {
-    if (fire.lit) {
-      fire.fuelSec -= dt;
-      if (fire.fuelSec <= 0) {
-        fire.lit = false;
-        log('Your campfire burned out — feed it wood (F) before dark.');
+  function clockLabel() {
+    // 06:00 at fraction 0, 18:00 at fraction 0.5, 06:00 again at 1.
+    const hours = 6 + dayFraction * 24;
+    const h = Math.floor(hours) % 24;
+    const m = Math.floor((hours - Math.floor(hours)) * 60);
+    const pad = function (n) {
+      return (n < 10 ? '0' : '') + n;
+    };
+    return pad(h) + ':' + pad(m);
+  }
+
+  function showMessage(text, seconds) {
+    message = text;
+    messageUntil = timeSec + (seconds || 3);
+  }
+
+  function setOverlay(title, body) {
+    hud.overlayTitle.textContent = title;
+    hud.overlayBody.innerHTML = body;
+    hud.overlay.classList.remove('hidden');
+  }
+
+  function hideOverlay() {
+    hud.overlay.classList.add('hidden');
+  }
+
+  function startGame() {
+    world = window.EmberWorld.create();
+    player = window.EmberPlayer.create();
+    wolves = [];
+    day = 1;
+    dayFraction = 0.08;
+    nightSpawned = false;
+    phase = 'playing';
+    message = '';
+    hideOverlay();
+    showMessage('Day 1 — gather wood, stone and berries before dark.', 5);
+  }
+
+  function winGame() {
+    phase = 'won';
+    window.EmberAudio.win();
+    setOverlay(
+      'You survived Ember Isle!',
+      'Dawn of day 5 breaks over the island. A rescue sail appears on the horizon — ' +
+        'five days of fire, fences and foraging, and you are going home.<br><br>' +
+        'Press R to play again.'
+    );
+  }
+
+  function loseGame(reason) {
+    phase = 'lost';
+    window.EmberAudio.lose();
+    setOverlay(
+      'The island claims another castaway',
+      reason + '<br><br>Press R to try again.'
+    );
+  }
+
+  // -- actions ---------------------------------------------------------------
+  function handleClick(viewX, viewY) {
+    if (phase !== 'playing') return;
+    const cam = window.EmberRender.cameraFor(player);
+    const wx = viewX + cam.x;
+    const wy = viewY + cam.y;
+    // A spear click near a wolf drives it off.
+    if (player.inv.spear > 0) {
+      const dx = wx - player.x;
+      const dy = wy - player.y;
+      if (Math.sqrt(dx * dx + dy * dy) < 260) {
+        if (window.EmberEnemies.spearHit(wolves, wx, wy, 90)) {
+          window.EmberAudio.wolfFlee();
+          showMessage('The spear drives the wolf back into the dark!', 2.5);
+          return;
+        }
+      }
+    }
+    // Otherwise a click starts gathering on the nearest node.
+    const node = window.EmberWorld.nearestNode(world, wx, wy, 90);
+    if (node && window.EmberPlayer.startGather(player, node)) {
+      mouseHeld = true;
+      gatherByMouse = true;
+      mouseWorld = { x: wx, y: wy };
+    }
+  }
+
+  function handleKey(code) {
+    if (code === 'KeyM') {
+      const muted = window.EmberAudio.toggleMute();
+      showMessage(muted ? 'Sound muted (M to unmute).' : 'Sound on.', 2);
+      return;
+    }
+    if (code === 'KeyR' && (phase === 'won' || phase === 'lost')) {
+      startGame();
+      return;
+    }
+    if (phase === 'title' && (code === 'Enter' || code === 'Space')) {
+      startGame();
+      return;
+    }
+    if (phase !== 'playing') return;
+    if (code === 'KeyF') {
+      const res = window.EmberCrafting.feedFire(world, player);
+      if (res.ok) {
+        window.EmberAudio.fire();
+        showMessage('You feed the fire. It burns brighter (+30 s).', 2.5);
+      } else {
+        window.EmberAudio.denied();
+        showMessage('Cannot feed the fire: ' + res.why + '.', 2.5);
+      }
+      return;
+    }
+    if (code === 'KeyQ') {
+      const ate = window.EmberPlayer.eat(player);
+      if (ate === 'stew') {
+        window.EmberAudio.eat();
+        showMessage('Berry stew: warm, filling, +12 health.', 2.5);
+      } else if (ate === 'berries') {
+        window.EmberAudio.eat();
+        showMessage('You eat a handful of berries.', 2);
+      } else {
+        window.EmberAudio.denied();
+        showMessage('Nothing to eat — gather berries first.', 2.5);
+      }
+      return;
+    }
+    if (code >= 'Digit1' && code <= 'Digit5') {
+      const res = window.EmberCrafting.craft(world, player, code.slice(-1));
+      if (res.ok) {
+        window.EmberAudio.craft();
+        showMessage('Crafted: ' + res.made + '.', 2.5);
+      } else {
+        window.EmberAudio.denied();
+        showMessage('Cannot craft: ' + res.why + '.', 3);
       }
     }
   }
 
-  // Movement.
-  const axis = input.moveAxis();
-  movePlayer(player, axis, dt, world);
-  const clamped = clampToIsland(player.x, player.y, CONFIG.playerRadius);
-  player.x = clamped.x;
-  player.y = clamped.y;
+  // -- the debug-hook API (window.__ember) ------------------------------------
+  function api() {
+    return {
+      setClock: function (d, frac) {
+        day = d;
+        dayFraction = frac;
+        nightSpawned = false;
+        if (phase === 'title') startGame();
+        // Re-apply the requested clock after startGame resets it.
+        day = d;
+        dayFraction = frac;
+      },
+      teleport: function (x, y) {
+        player.x = x;
+        player.y = y;
+      },
+      give: function (items) {
+        for (const k of Object.keys(items)) window.EmberPlayer.addItem(player, k, items[k]);
+      },
+      spawnWolfNear: function (dist) {
+        const w = window.EmberEnemies.createWolf(player.x + dist, player.y + 40);
+        w.state = 'stalk';
+        wolves.push(w);
+        return true;
+      },
+      buildCampfireHere: function () {
+        window.EmberWorld.addCampfire(world, player.x + 60, player.y + 30);
+        return true;
+      },
+      buildFenceHere: function () {
+        window.EmberWorld.addFence(world, player.x + 70, player.y, 0);
+        return true;
+      },
+      gatherNearest: function () {
+        const node = window.EmberWorld.nearestNode(world, player.x, player.y, C.GATHER_RANGE);
+        if (!node) return false;
+        window.EmberPlayer.startGather(player, node);
+        mouseHeld = true;
+        return true;
+      },
+      snapshot: function () {
+        return {
+          phase: phase,
+          day: day,
+          dayFraction: dayFraction,
+          isNight: isNight(),
+          health: player.health,
+          hunger: player.hunger,
+          inv: Object.assign({}, player.inv),
+          wolves: wolves.length,
+          campfires: world.campfires.length,
+          fences: world.fences.length,
+          x: Math.round(player.x),
+          y: Math.round(player.y),
+          nodes: world.nodes
+            .filter(function (n) {
+              return n.hitsLeft > 0;
+            })
+            .map(function (n) {
+              return { kind: n.kind, x: Math.round(n.x), y: Math.round(n.y) };
+            }),
+        };
+      },
+    };
+  }
 
-  // Hunger, health, and recovery by the fire.
-  const fireNear = nearestLitFire(world, player.x, player.y, 150);
-  tickNeeds(player, dt, Boolean(fireNear));
-  if (player.health <= 0) { loseGame(player.hunger <= 0 ? 'You starved on Ember Isle.' : 'The wolves got you.'); return; }
+  // -- main loop ---------------------------------------------------------------
+  function tick(ts) {
+    requestAnimationFrame(tick);
+    const dt = Math.min(0.05, (ts - lastTs) / 1000 || 0.016);
+    lastTs = ts;
+    if (phase === 'playing') {
+      timeSec += dt;
+      dayFraction += dt / C.DAY_LENGTH_SEC;
+      if (dayFraction >= 1) {
+        dayFraction -= 1;
+        day += 1;
+        nightSpawned = false;
+        if (day > C.DAYS_TO_WIN - 1 && dayFraction < 0.02) {
+          // Dawn of day 5: survived.
+          if (day >= C.DAYS_TO_WIN) {
+            winGame();
+          }
+        }
+        if (phase === 'playing') showMessage('Day ' + Math.min(day, C.DAYS_TO_WIN) + ' dawns. ' + (C.DAYS_TO_WIN - day) + ' more to survive.', 4);
+      }
 
-  // Night spawning: more wolves each night, capped.
-  if (isNight()) {
-    game.wolvesTonight = Math.min(2 + game.day, 6);
-    if (game.wolvesSpawnedTonight < game.wolvesTonight && game.wolves.length < game.wolvesTonight) {
-      const angle = Math.random() * Math.PI * 2;
-      const r = CONFIG.worldRadius - 40;
-      spawnWolf(game.wolves, Math.cos(angle) * r, Math.sin(angle) * r);
-      game.wolvesSpawnedTonight += 1;
-      if (game.wolvesSpawnedTonight === 1) {
-        log('Something moves in the dark — shadow wolves!');
-        audio.wolfHowl();
+      const night = isNight();
+      if (night && !nightSpawned) {
+        nightSpawned = true;
+        const pack = window.EmberEnemies.spawnNightPack(world, player, day);
+        wolves.push.apply(wolves, pack);
+        window.EmberAudio.growl();
+        showMessage('Night falls — shadow wolves slip out of the trees. Stay by the fire!', 4);
+      }
+
+      window.EmberPlayer.update(player, window.EmberInput.keys, dt, night);
+      window.EmberWorld.update(world, dt);
+      window.EmberEnemies.update(wolves, world, player, dt, night, function (dmg) {
+        window.EmberPlayer.hurt(player, dmg);
+        window.EmberAudio.hurt();
+        showMessage('A wolf bites you! (-' + dmg + ' health)', 2.5);
+      });
+
+      // Held-mouse gathering: stops the moment the button is released.
+      // (A gather started by the screenshot hooks is not a mouse hold, so
+      // it is left alone — the hook drives it instead.)
+      if (gatherByMouse && !window.EmberInput.isMouseDown()) {
+        mouseHeld = false;
+        gatherByMouse = false;
+        if (player.gather) player.gather = null;
+      }
+      if (mouseHeld && player.gather) {
+        const got = window.EmberPlayer.tickGather(player, dt, world);
+        if (got) {
+          window.EmberPlayer.addItem(player, got, 1);
+          window.EmberAudio.pickup();
+          showMessage('Gathered 1 ' + got + '.', 1.5);
+        }
+      }
+
+      // Wolf growls drift in while the pack circles.
+      growlCooldown -= dt;
+      if (night && wolves.length > 0 && growlCooldown <= 0) {
+        growlCooldown = 7 + Math.random() * 6;
+        window.EmberAudio.growl();
+      }
+
+      if (!player.alive) {
+        const reason =
+          player.hunger <= 0
+            ? 'Hunger took you in the end — the island gives, but only to those who gather.'
+            : 'The wolves got you in the dark.';
+        loseGame(reason);
       }
     }
-  }
 
-  // Wolves hunt; a bite hurts.
-  const result = updateWolves(game.wolves, player, world, dt, isNight());
-  if (result.bite) {
-    damagePlayer(player, CONFIG.wolfDamage);
-    audio.hurt();
-    log('A wolf bit you! Get back to the firelight or fight back (click).');
-    if (player.health <= 0) { loseGame('The wolves got you.'); return; }
-  }
-  const removed = removeDeadWolves(game.wolves);
-  if (removed > 0) {
-    audio.wolfDie();
-    log(`Drove off a shadow wolf. ${game.wolves.length} still out there.`);
-  }
-
-  // Mouse: click gathers the nearest node, or swings the spear at wolves.
-  if (input.consumeClick()) {
-    const wolfNear = game.wolves.some((w) => distance(w.x, w.y, player.x, player.y) < 95);
-    if (player.spear && wolfNear) {
-      player.swingTimer = 0.3;
-      const hits = spearHit(game.wolves, player);
-      audio.chop();
-      if (hits > 0) log(`Spear swing hit ${hits} ${hits === 1 ? 'wolf' : 'wolves'}!`);
-      else log('Spear swing missed — the wolf circled away.');
-    } else {
-      const target = nearestNode(world, player.x, player.y, CONFIG.gatherRange);
-      if (target) {
-        player.gatherTarget = target;
-        player.gatherProgress = 0;
+    // Consume input every frame, whatever the phase.
+    let click;
+    while ((click = window.EmberInput.takeClick()) !== null) {
+      if (phase === 'title') {
+        startGame();
+      } else {
+        handleClick(click.x, click.y);
       }
     }
+    let key;
+    while ((key = window.EmberInput.takeKey()) !== null) handleKey(key);
+
+    if (timeSec > messageUntil) message = '';
+    window.EmberRender.draw({
+      world: world,
+      player: player,
+      wolves: wolves,
+      day: Math.min(day, C.DAYS_TO_WIN),
+      dayFraction: dayFraction,
+      isNight: isNight(),
+      nightAlpha: nightAlpha(),
+      clockLabel: clockLabel(),
+      message: message,
+      timeSec: timeSec,
+    });
   }
 
-  // Hold mouse to keep gathering the targeted node. A staged screenshot
-  // scene (shots.js) holds the gather down the same way, so its progress
-  // ring shows in the render.
-  const gathering = input.mouse.down || game.holdGather;
-  if (gathering && player.gatherTarget) {
-    const target = player.gatherTarget;
-    const amount = target.kind === 'tree' ? target.node.wood : target.kind === 'rock' ? target.node.stone : target.node.berries;
-    if (amount <= 0 || distance(player.x, player.y, target.node.x, target.node.y) > CONFIG.gatherRange + 30) {
-      player.gatherTarget = null;
-      player.gatherProgress = 0;
-    } else {
-      player.gatherProgress += dt / CONFIG.gatherTimeSec;
-      if (player.gatherProgress >= 1) {
-        const got = gatherFrom(player, target);
-        audio.pickup();
-        if (got) log(`${got} — ${target.kind === 'tree' ? 'chop another?' : target.kind === 'rock' ? 'mine another?' : 'pick another?'}`);
-        player.gatherProgress = 0;
-        const left = target.kind === 'tree' ? target.node.wood : target.kind === 'rock' ? target.node.stone : target.node.berries;
-        if (left <= 0) player.gatherTarget = null;
-      }
-    }
-  } else {
-    player.gatherProgress = 0;
-    if (!gathering) player.gatherTarget = null;
-  }
+  // The title overlay sits above the canvas, so it needs its own click:
+  // a click anywhere on it starts the game, exactly like Enter does.
+  hud.overlay.addEventListener('click', function () {
+    window.EmberAudio.unlock();
+    if (phase === 'title') startGame();
+  });
 
-  // Crafting keys, eating, feeding the fire, sound toggle.
-  for (const recipe of RECIPES) {
-    if (input.wasPressed(recipe.key)) {
-      const message = craft(player, world, recipe);
-      if (message) log(message);
-      if (message && !message.startsWith('need') && !message.startsWith('you already') && !message.startsWith('stew needs')) audio.craft();
-      else if (message) audio.denied();
-    }
-  }
-  if (input.wasPressed('q')) {
-    const message = eatBerries(player);
-    if (message) { log(message); audio.eat(); }
-    else { log('Nothing to eat — gather berries first.'); audio.denied(); }
-  }
-  if (input.wasPressed('f')) {
-    const message = feedFire(player, world);
-    if (message) log(message);
-    if (message && message.startsWith('fed')) audio.fire();
-  }
-  if (input.wasPressed('m')) {
-    const on = audio.toggle();
-    log(on ? 'Sound on.' : 'Sound off.');
-  }
-  input.consumePressed();
-
-  // Torch burns only while carried; it is the light you take with you.
-  player.torchLit = player.torch;
-}
-
-function drawTitle() {
-  renderer.drawWorld(game, game.timeSec);
-  const w = renderer.viewW();
-  const h = renderer.viewH();
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = 'rgba(8, 12, 20, 0.55)';
-  ctx.fillRect(0, 0, w, h);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#f6eccd';
-  ctx.font = 'bold 64px Georgia, serif';
-  ctx.fillText('EMBER ISLE', w / 2, h / 2 - 90);
-  ctx.font = 'italic 22px Georgia, serif';
-  ctx.fillStyle = '#ffb347';
-  ctx.fillText('A castaway survival game — gather by day, keep the fire lit by night.', w / 2, h / 2 - 52);
-  ctx.font = '17px Georgia, serif';
-  ctx.fillStyle = '#f6eccd';
-  ctx.fillText('WASD / arrows to move · click near a tree, rock or bush to gather', w / 2, h / 2 + 6);
-  ctx.fillText('1 Campfire · 2 Torch · 3 Spear · 4 Fence · 5 Stew · F feed fire · Q eat · M mute', w / 2, h / 2 + 34);
-  ctx.fillText('Shadow wolves hunt after dark. Firelight holds them back. Survive 5 days.', w / 2, h / 2 + 62);
-  ctx.font = 'bold 20px Georgia, serif';
-  ctx.fillStyle = '#ffd76a';
-  const pulse = 0.7 + Math.sin(game.timeSec * 3) * 0.3;
-  ctx.globalAlpha = pulse;
-  ctx.fillText('— press SPACE or click to begin —', w / 2, h / 2 + 110);
-  ctx.globalAlpha = 1;
-  ctx.textAlign = 'left';
-}
-
-function drawEnd(won) {
-  renderer.drawWorld(game, game.timeSec);
-  const w = renderer.viewW();
-  const h = renderer.viewH();
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = 'rgba(8, 12, 20, 0.6)';
-  ctx.fillRect(0, 0, w, h);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = won ? '#7ddb7d' : '#ff5d5d';
-  ctx.font = 'bold 52px Georgia, serif';
-  ctx.fillText(won ? 'YOU SURVIVED!' : 'THE ISLE CLAIMS YOU', w / 2, h / 2 - 40);
-  ctx.fillStyle = '#f6eccd';
-  ctx.font = '19px Georgia, serif';
-  ctx.fillText(
-    won
-      ? `Five dawns on Ember Isle — rescued at last, with ${game.player.wood} wood and ${game.player.stone} stone to spare.`
-      : game.loseReason || 'Your journey ends here.',
-    w / 2, h / 2 + 4,
+  // Title screen over a live island backdrop.
+  setOverlay(
+    'Ember Isle',
+    'Shipwrecked on a wild island. Gather by day, keep the fire lit by night, ' +
+      'and survive until the dawn of day 5.<br><br>' +
+      '<b>WASD / arrows</b> move &nbsp;·&nbsp; <b>Click</b> a tree, rock or bush to gather<br>' +
+      '<b>1–5</b> craft &nbsp;·&nbsp; <b>F</b> feed fire &nbsp;·&nbsp; <b>Q</b> eat &nbsp;·&nbsp; <b>M</b> mute<br><br>' +
+      'Click anywhere or press Enter to begin.'
   );
-  ctx.fillText('Press R to wash up on the shore again.', w / 2, h / 2 + 40);
-  ctx.textAlign = 'left';
-}
-
-function frame(nowMs) {
-  const nowSec = nowMs / 1000;
-  const dt = clamp(nowSec - (game.lastFrameSec || nowSec), 0, 0.05);
-  game.lastFrameSec = nowSec;
-
-  if (game.state === 'title') {
-    game.timeSec += dt;
-    if (input.wasPressed('space') || input.wasPressed('enter') || input.consumeClick()) startGame();
-    input.consumePressed();
-    drawTitle();
-  } else if (game.state === 'playing') {
-    update(dt);
-    if (game.state === 'playing') renderer.drawWorld(game, game.timeSec);
-    else if (game.state === 'won') drawEnd(true);
-    else drawEnd(false);
-  } else {
-    game.timeSec += dt;
-    if (input.wasPressed('r')) window.location.reload();
-    input.consumePressed();
-    drawEnd(game.state === 'won');
-  }
-  requestAnimationFrame(frame);
-}
-
-requestAnimationFrame(frame);
+  requestAnimationFrame(tick);
+})();
