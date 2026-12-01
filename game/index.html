@@ -1,20 +1,139 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="data:,">
 <title>Ember Isle — a castaway survival game</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%232f6b2a'/%3E%3Cpath d='M16 6 L20 16 L16 26 L12 16 Z' fill='%23ffd23e'/%3E%3C/svg%3E">
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #0e3a44; }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
-  /* Read aloud, never shown: the status line screen readers announce. */
-  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #101c26; }
+  body {
+    font-family: "Trebuchet MS", Verdana, sans-serif;
+    color: #f2ead8;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #wrap { position: relative; width: 1280px; max-width: 100vw; }
+  canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    background: #1d4e6b;
+    border: 3px solid #2c4a34;
+    border-radius: 8px;
+    cursor: crosshair;
+  }
+  .hud {
+    position: absolute;
+    pointer-events: none;
+    font-size: 15px;
+    text-shadow: 0 1px 3px rgba(0,0,0,0.8);
+  }
+  #hud-top-left { top: 12px; left: 14px; width: 250px; }
+  .bar-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .bar-label { width: 52px; font-weight: bold; font-size: 13px; letter-spacing: 1px; }
+  .bar { flex: 1; height: 14px; background: rgba(0,0,0,0.55); border: 1px solid rgba(255,255,255,0.35); border-radius: 7px; overflow: hidden; }
+  .bar > div { height: 100%; border-radius: 6px; transition: width 0.2s; }
+  #health-fill { background: linear-gradient(#ff6b5e, #c22e1f); width: 100%; }
+  #hunger-fill { background: linear-gradient(#ffb63e, #e07b12); width: 100%; }
+  .bar-num { width: 64px; font-size: 12px; color: #ffe9b0; }
+  #hud-top-right { top: 12px; right: 14px; text-align: right; }
+  #day-text { font-size: 20px; font-weight: bold; color: #ffe9b0; }
+  #clock-text { font-size: 15px; color: #d8e8f0; }
+  #fire-text { font-size: 13px; color: #ffb63e; margin-top: 4px; }
+  #wolf-text { font-size: 14px; font-weight: bold; color: #ff8a7a; margin-top: 4px; }
+  #hud-bottom-left {
+    bottom: 12px; left: 14px;
+    background: rgba(0,0,0,0.5);
+    border: 1px solid rgba(255,255,255,0.25);
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-size: 14px;
+    letter-spacing: 0.5px;
+  }
+  #hud-bottom-right {
+    bottom: 12px; right: 14px;
+    text-align: right;
+    background: rgba(0,0,0,0.5);
+    border: 1px solid rgba(255,255,255,0.25);
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: #e8e0c8;
+  }
+  #message {
+    top: 64px; left: 50%;
+    transform: translateX(-50%);
+    background: rgba(0,0,0,0.6);
+    border-radius: 6px;
+    padding: 7px 16px;
+    font-size: 15px;
+    color: #ffe9b0;
+    white-space: nowrap;
+  }
+  #message:empty { display: none; }
+  #overlay {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    text-align: center;
+    background: rgba(6, 14, 22, 0.72);
+    border-radius: 8px;
+    z-index: 5;
+  }
+  #overlay.hidden { display: none; }
+  #overlay-title {
+    font-size: 54px; font-weight: bold; letter-spacing: 3px;
+    color: #ffd23e;
+    text-shadow: 0 3px 0 #7a4a00, 0 6px 18px rgba(0,0,0,0.7);
+    margin-bottom: 14px;
+  }
+  #overlay-body { font-size: 17px; line-height: 1.7; color: #f2ead8; max-width: 640px; }
+  #overlay-body b { color: #ffe9b0; }
 </style>
 </head>
 <body>
-<canvas id="game" aria-label="Ember Isle: a castaway survival game. Gather wood, stone and berries by day, keep a campfire lit, and survive the shadow wolves at night."></canvas>
-<p id="status" role="status" aria-live="polite"></p>
-<script type="module" src="./src/main.js"></script>
+<div id="wrap">
+  <canvas id="game" width="1280" height="720"></canvas>
+
+  <div class="hud" id="hud-top-left">
+    <div class="bar-row"><span class="bar-label">HEALTH</span><div class="bar"><div id="health-fill"></div></div><span class="bar-num" id="health-text">100 / 100</span></div>
+    <div class="bar-row"><span class="bar-label">HUNGER</span><div class="bar"><div id="hunger-fill"></div></div><span class="bar-num" id="hunger-text">100 / 100</span></div>
+  </div>
+
+  <div class="hud" id="hud-top-right">
+    <div id="day-text">Day 1 / 5</div>
+    <div id="clock-text">06:00</div>
+    <div id="fire-text"></div>
+    <div id="wolf-text"></div>
+  </div>
+
+  <div class="hud" id="message"></div>
+  <div class="hud" id="hud-bottom-left"><span id="inv-text">Wood 0 · Stone 0 · Berries 0 · Stew 0 · Torch 0 · Spear 0</span></div>
+  <div class="hud" id="hud-bottom-right">
+    1 Campfire · 2 Torch · 3 Spear · 4 Fence · 5 Stew<br>
+    Click tree / rock / bush to gather · F feed fire · Q eat · M mute
+  </div>
+
+  <div id="overlay">
+    <div id="overlay-title">Ember Isle</div>
+    <div id="overlay-body"></div>
+  </div>
+</div>
+
+<script src="src/config.js"></script>
+<script src="src/random.js"></script>
+<script src="src/world.js"></script>
+<script src="src/player.js"></script>
+<script src="src/enemies.js"></script>
+<script src="src/crafting.js"></script>
+<script src="src/audio.js"></script>
+<script src="src/input.js"></script>
+<script src="src/render.js"></script>
+<script src="src/shots.js"></script>
+<script src="src/main.js"></script>
 </body>
 </html>
